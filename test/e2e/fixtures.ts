@@ -17,7 +17,12 @@ export const RUN_LABEL = `e2e-run-${RUN_ID}`
 /** Carried by every fixture ever created, so a crashed run can be reclaimed later. */
 export const SHARED_LABEL = 'e2e-cli'
 
-/** Both labels, in the shape Confluence's create-content endpoint expects. */
+/**
+ * Both labels, in the shape the label endpoint expects.
+ *
+ * v2 page creation takes no labels and v2 pages expose no label-add route, so
+ * fixtures stamp these through the v1 label endpoint after each create.
+ */
 const LABEL_METADATA = [SHARED_LABEL, RUN_LABEL].map((name) => ({name, prefix: 'global'}))
 
 type ConfluenceResponse = {body: unknown; status: number}
@@ -52,6 +57,57 @@ async function call(method: string, endpoint: string, body?: unknown): Promise<C
 
   const text = await response.text()
   return {body: text ? JSON.parse(text) : null, status: response.status}
+}
+
+/**
+ * Stamps labels onto a page through the v1 label endpoint.
+ *
+ * The v2 pages API exposes label reads but no add route (POST answers 405),
+ * and the v1 create-with-labels payload went away with the removed v1 create,
+ * so the label endpoint — still served — is the one place labels can be
+ * written from.
+ *
+ * @param id The page id.
+ * @param labels The labels to add, in endpoint shape.
+ * @returns Nothing; throws on failure.
+ * @throws {Error} If Confluence refuses the request.
+ */
+async function addLabels(id: string, labels: Array<{name: string; prefix: string}>): Promise<void> {
+  const {body, status} = await call('POST', `/wiki/rest/api/content/${id}/label`, labels)
+  if (status !== 200) {
+    throw new Error(`addLabels ${id} failed: ${status} ${JSON.stringify(body)}`)
+  }
+}
+
+/**
+ * The id of the fixture space, resolved once per process.
+ *
+ * The v2 pages API keys everything by space *id* and has no space-key
+ * parameter, so the space key this suite is written against has to be
+ * resolved before the first create or trash listing.
+ *
+ * @returns The space id.
+ * @throws {Error} If the space lookup fails or the space is unknown.
+ */
+let spaceIdPromise: Promise<string> | undefined
+
+function resolveSpaceId(): Promise<string> {
+  spaceIdPromise ??= (async () => {
+    const query = new URLSearchParams({keys: E2E_SPACE})
+    const {body, status} = await call('GET', `/wiki/api/v2/spaces?${query.toString()}`)
+    if (status !== 200) {
+      throw new Error(`resolveSpaceId failed: ${status} ${JSON.stringify(body)}`)
+    }
+
+    const space = (body as {results?: Array<{id?: string}>}).results?.[0]
+    if (!space?.id) {
+      throw new Error(`resolveSpaceId: space "${E2E_SPACE}" not found`)
+    }
+
+    return space.id
+  })()
+
+  return spaceIdPromise
 }
 
 /**
@@ -94,25 +150,32 @@ function forgetParentPage(): void {
  * Fixtures are never created through the CLI: they are the oracle the CLI is
  * checked against, so they must not share its code path.
  *
- * @param overrides Extra or replacement content fields, e.g. a `title` or `body`.
- * @param extraLabels Labels to add on top of the two every fixture carries.
- *   Pass a suite-specific label when the suite makes CQL assertions: the shared
+ * v2 page creation takes no labels, so the base label set is stamped through
+ * the label endpoint after the create. A `metadata` override keeps controlling
+ * that stamp: `{metadata: {}}` (the unlabelled look-alike case) removes every
+ * label, and any other `metadata.labels` replaces the default names wholesale.
+ *
+ * @param overrides Extra or replacement create fields, e.g. a `title`. The
+ *   `metadata` key is consumed here and never reaches the v2 payload.
+ * @param extraLabels Labels to add on top of the base set. Pass a
+ *   suite-specific label when the suite makes CQL assertions: the shared
  *   run label is churned by every other suite's cleanup, and a search racing
  *   those deletions is the flakiest thing in this suite.
  * @returns The created page id.
- * @throws {Error} If Confluence rejects the request.
+ * @throws {Error} If Confluence rejects the create or the labelling.
  */
 export async function seedPage(overrides: Record<string, unknown> = {}, extraLabels: string[] = []): Promise<string> {
   const ancestorId = await ensureParentPage()
+  const metadata = overrides.metadata as undefined | {labels?: Array<{name: string}>}
+  const createFields = {...overrides}
+  delete createFields.metadata
 
-  const {body, status} = await call('POST', '/wiki/rest/api/content', {
-    ancestors: [{id: ancestorId}],
-    body: {storage: {representation: 'storage', value: '<p>e2e fixture</p>'}},
-    metadata: {labels: [...LABEL_METADATA, ...extraLabels.map((name) => ({name, prefix: 'global'}))]},
-    space: {key: E2E_SPACE},
+  const {body, status} = await call('POST', '/wiki/api/v2/pages', {
+    body: {representation: 'storage', value: '<p>e2e fixture</p>'},
+    parentId: ancestorId,
+    spaceId: await resolveSpaceId(),
     title: fixtureTitle('fixture'),
-    type: 'page',
-    ...overrides,
+    ...createFields,
   })
 
   // The create endpoint answers 200, not the 201 the REST conventions suggest.
@@ -121,7 +184,21 @@ export async function seedPage(overrides: Record<string, unknown> = {}, extraLab
   }
 
   const {id} = body as {id: string}
+  // Recorded before labelling, so even a labelling failure leaves the page in
+  // the in-run backstop set.
   created.add(id)
+
+  const names = metadata ? (metadata.labels ?? []).map((label) => label.name) : [SHARED_LABEL, RUN_LABEL]
+  const labels = [...names, ...extraLabels]
+  // The label endpoint rejects an empty list, which is exactly what a
+  // `metadata: {}` override (no labels at all) computes — so skip the call.
+  if (labels.length > 0) {
+    await addLabels(
+      id,
+      labels.map((name) => ({name, prefix: 'global'})),
+    )
+  }
+
   return id
 }
 
@@ -169,12 +246,10 @@ export async function seedFooterComment(pageId: string, storageValue: string, pa
  */
 async function ensureParentPage(): Promise<string> {
   parentPage ??= (async () => {
-    const {body, status} = await call('POST', '/wiki/rest/api/content', {
-      body: {storage: {representation: 'storage', value: '<p>Fixtures for one e2e run. Safe to delete.</p>'}},
-      metadata: {labels: LABEL_METADATA},
-      space: {key: E2E_SPACE},
+    const {body, status} = await call('POST', '/wiki/api/v2/pages', {
+      body: {representation: 'storage', value: '<p>Fixtures for one e2e run. Safe to delete.</p>'},
+      spaceId: await resolveSpaceId(),
       title: `[e2e ${RUN_ID}] fixtures`,
-      type: 'page',
     })
 
     if (status !== 200 && status !== 201) {
@@ -183,6 +258,7 @@ async function ensureParentPage(): Promise<string> {
 
     const {id} = body as {id: string}
     created.add(id)
+    await addLabels(id, LABEL_METADATA)
     parentPageId = id
     return id
   })()
@@ -289,11 +365,23 @@ export async function waitForIndexed(label: string, ids: string[]): Promise<stri
  * An existence check that does not go through CQL, so it is not subject to the
  * search index's lag — 404 means gone, right now.
  *
- * @param id The page id.
+ * The v2 pages API keeps serving trashed pages on a plain read, so the v1
+ * semantics — a trashed page reads as 404 — come from filtering to
+ * `status=current`. An explicit `?status=` carried in `id` (the trash checks
+ * pass `${id}?status=trashed`) wins over that default.
+ *
+ * @param id The page id, optionally carrying a query string.
  * @returns The status code: 200 if the page is there, 404 once it is gone.
  */
 export async function pageHttpStatus(id: string): Promise<number> {
-  const {status} = await call('GET', `/wiki/rest/api/content/${id}`)
+  const [pageId, query = ''] = id.split('?', 2)
+  const params = new URLSearchParams(query)
+  if (!params.has('status')) {
+    params.set('status', 'current')
+  }
+
+  const suffix = params.toString()
+  const {status} = await call('GET', `/wiki/api/v2/pages/${pageId}${suffix ? `?${suffix}` : ''}`)
   return status
 }
 
@@ -315,23 +403,21 @@ export async function pageHttpStatus(id: string): Promise<number> {
  */
 export async function trackPage(id: string): Promise<void> {
   created.add(id)
-  // The label endpoint takes the same {name, prefix} shape the create endpoint
-  // reads from metadata.labels.
-  const {body, status} = await call('POST', `/wiki/rest/api/content/${id}/label`, LABEL_METADATA)
-  if (status !== 200) {
-    throw new Error(`trackPage ${id} failed to label: ${status} ${JSON.stringify(body)}`)
-  }
+  await addLabels(id, LABEL_METADATA)
 }
 
 /**
  * Trashes a page without purging it — the state `conni content delete` leaves
  * behind, and the state `purgeTrashedFixtures` has to make a decision about.
  *
+ * The v2 delete answers 204 for a current page (moved to the trash) and 404
+ * for one already trashed or gone — both tolerated.
+ *
  * @param id The page id.
  * @throws {Error} If Confluence refuses the deletion.
  */
 export async function trashPage(id: string): Promise<void> {
-  const {body, status} = await call('DELETE', `/wiki/rest/api/content/${id}`)
+  const {body, status} = await call('DELETE', `/wiki/api/v2/pages/${id}`)
   if (status !== 204 && status !== 404) {
     throw new Error(`trashPage ${id} failed: ${status} ${JSON.stringify(body)}`)
   }
@@ -340,12 +426,13 @@ export async function trashPage(id: string): Promise<void> {
 /**
  * Deletes a page, tolerating one that is already gone.
  *
- * Confluence's delete is two-phase: the first call moves the page to the
- * space's trash, and only `?status=trashed` purges it. Stopping at the first
- * would leave every nightly run's fixtures piling up in the trash, still
+ * Confluence's delete is two-phase: the plain v2 delete moves the page to the
+ * space's trash, and only `?purge=true` removes it for good. Stopping at the
+ * first would leave every nightly run's fixtures piling up in the trash, still
  * counting against the space and still visible to anyone browsing it.
  *
- * Purging a parent cascades to its children, so a child deleted afterwards
+ * The purge does not cascade to children (the v1 purge did), so every fixture
+ * is deleted individually and a child already deleted beforehand simply
  * answers 404 — tolerated here rather than treated as a failure.
  *
  * @param id The page id.
@@ -354,7 +441,7 @@ export async function trashPage(id: string): Promise<void> {
 export async function deletePage(id: string): Promise<void> {
   await trashPage(id)
 
-  const purged = await call('DELETE', `/wiki/rest/api/content/${id}?status=trashed`)
+  const purged = await call('DELETE', `/wiki/api/v2/pages/${id}?purge=true`)
   if (purged.status !== 204 && purged.status !== 404) {
     throw new Error(`deletePage ${id} failed to purge: ${purged.status} ${JSON.stringify(purged.body)}`)
   }
@@ -369,14 +456,14 @@ export async function deletePage(id: string): Promise<void> {
  * Deletes every page in `ids`, tolerating individual failures until all
  * deletions have been attempted, then throwing if any actually failed.
  *
- * Sequential, not Promise.allSettled: trashing a page moves its whole subtree
- * to trash, and a child's own trash call issued while that move is in flight
- * fails to acquire the page move lock the parent's move holds — 409 "Failed to
- * acquire page move lock within 7 SECONDS", observed intermittently since the
- * sandbox began enforcing the lock. In sequence the first trash completes and
- * every stranded descendant afterwards is simply already gone, which
- * trashPage and deletePage both tolerate. Each deletion is still attempted
- * even after one fails, so a single stuck page never masks the rest.
+ * Sequential, not Promise.allSettled: each page needs its own trash and purge
+ * now that a purge no longer cascades, and any delete call racing a concurrent
+ * page move can fail to acquire the page move lock — 409 "Failed to acquire
+ * page move lock within 7 SECONDS", observed intermittently since the sandbox
+ * began enforcing the lock. In sequence an ancestor's move completing first
+ * leaves a stranded descendant simply already gone, which trashPage and
+ * deletePage both tolerate, and every deletion is still attempted even after
+ * one fails, so a single stuck page never masks the rest.
  *
  * @param ids The page ids to delete.
  * @throws {Error} If any deletion failed.
@@ -479,10 +566,9 @@ export async function sweepRun(timeoutMs = 60_000): Promise<number> {
  * Ownership is decided by the fixture label and nothing else. A title prefix is
  * not an ownership marker — a human's page can plausibly be titled
  * "[e2e notes]" — and purging is irreversible, so a candidate is purged only
- * once its label has actually been read back. That read has to go through the
- * v2 pages API, because the v1 view of trashed content strips labels and 404s
- * content properties (both verified against the live API); v1 is still used for
- * the listing itself, since it is the one that honours the space filter.
+ * once its label has actually been read back. That read goes through the v2
+ * labels endpoint, which unlike the removed v1 view still serves trashed
+ * content (both directions verified against the live API).
  *
  * @returns How many pages were purged.
  * @throws {Error} If the trash listing fails.
@@ -490,26 +576,30 @@ export async function sweepRun(timeoutMs = 60_000): Promise<number> {
 export async function purgeTrashedFixtures(): Promise<number> {
   const limit = 100
   const candidates: string[] = []
+  const spaceId = await resolveSpaceId()
+  let cursor: string | undefined
 
-  for (let start = 0; ; start += limit) {
-    const query = new URLSearchParams({
-      limit: String(limit),
-      spaceKey: E2E_SPACE,
-      start: String(start),
-      status: 'trashed',
-    })
+  for (;;) {
+    const query = new URLSearchParams({limit: String(limit), 'space-id': spaceId, status: 'trashed'})
+    if (cursor) query.set('cursor', cursor)
+
     // eslint-disable-next-line no-await-in-loop
-    const {body, status} = await call('GET', `/wiki/rest/api/content?${query.toString()}`)
+    const {body, status} = await call('GET', `/wiki/api/v2/pages?${query.toString()}`)
 
     if (status !== 200) {
       throw new Error(`purgeTrashedFixtures failed: ${status} ${JSON.stringify(body)}`)
     }
 
-    const page = body as {results?: Array<{id: string}>}
+    const page = body as {_links?: {next?: string}; results?: Array<{id: string}>}
     const results = page.results ?? []
     candidates.push(...results.map((result) => result.id))
 
-    if (results.length < limit) break
+    // v2 collections paginate by cursor through `_links.next`, not `start`.
+    cursor = page._links?.next
+      ? (new URL(page._links.next, 'https://example.invalid').searchParams.get('cursor') ?? undefined)
+      : undefined
+
+    if (!cursor) break
   }
 
   const verdicts = await Promise.all(candidates.map(async (id) => ({id, owned: await carriesFixtureLabel(id)})))
