@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.14.1](https://github.com/hesedcasa/conni/compare/v0.14.0...v0.14.1) (2026-12-23)
+
+
+### 🛠️ Fixes
+
+* **e2e:** move fixture helpers to v2 API after v1 REST removal ([#207](https://github.com/hesedcasa/conni/issues/207)) ([d71ef5e](https://github.com/hesedcasa/conni/commit/d71ef5efa076713e1c4a4b2dbbacd65b9fa4f4b8))
+
 ## [0.14.0](https://github.com/hesedcasa/conni/compare/v0.13.0...v0.14.0) (2026-10-18)
 
 
